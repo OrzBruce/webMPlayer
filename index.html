@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f6feb">
+<title>WebM 播放器</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<style>
+  :root {
+    --bg: #f6f8fa; --card: #ffffff; --fg: #1f2328; --muted: #656d76;
+    --accent: #1f6feb; --accent-fg: #ffffff; --btn: #eaeef2; --border: #d0d7de;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117; --card: #161b22; --fg: #e6edf3; --muted: #8d96a0;
+      --accent: #2f81f7; --accent-fg: #ffffff; --btn: #21262d; --border: #30363d;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    background: var(--bg); color: var(--fg);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", "Microsoft JhengHei", sans-serif;
+    display: flex; justify-content: center; align-items: flex-start;
+    padding: max(16px, env(safe-area-inset-top)) 16px 16px;
+  }
+  main {
+    width: 100%; max-width: 480px; margin-top: 6vh;
+    background: var(--card); border: 1px solid var(--border); border-radius: 16px;
+    padding: 20px; display: flex; flex-direction: column; gap: 14px;
+  }
+  h1 { margin: 0; font-size: 1.25rem; }
+  button, .pick {
+    font: inherit; color: var(--fg); background: var(--btn);
+    border: 1px solid var(--border); border-radius: 12px; cursor: pointer;
+    -webkit-tap-highlight-color: transparent; user-select: none;
+  }
+  button:disabled { opacity: .4; cursor: default; }
+  .pick { display: block; text-align: center; padding: 12px; font-weight: 600; }
+  .name { font-weight: 600; word-break: break-all; min-height: 1.5em; }
+  .note { color: var(--accent); font-size: .9rem; min-height: 1.35em; margin-top: -10px; }
+  input[type=range] { width: 100%; accent-color: var(--accent); height: 28px; margin: 0; }
+  .time { display: flex; justify-content: space-between; color: var(--muted);
+          font-variant-numeric: tabular-nums; margin-top: -10px; font-size: .9rem; }
+  .play {
+    background: var(--accent); color: var(--accent-fg); border: none;
+    font-size: 1.5rem; font-weight: 700; padding: 18px; border-radius: 16px;
+  }
+  .speed { display: grid; grid-template-columns: 72px 1fr 72px; gap: 10px; }
+  .speed button { padding: 14px 0; font-size: 1.3rem; font-weight: 700; }
+  #rate { font-variant-numeric: tabular-nums; }
+  .hint { color: var(--muted); font-size: .8rem; text-align: center; margin: 0; }
+  @media (hover: none) { .hint { display: none; } }
+</style>
+</head>
+<body>
+<main>
+  <h1>WebM 播放器</h1>
+
+  <label class="pick">選擇檔案
+    <input id="file" type="file" accept="audio/*,video/webm,.webm" hidden>
+  </label>
+
+  <div id="name" class="name">尚未選擇檔案</div>
+  <div id="note" class="note"></div>
+
+  <input id="seek" type="range" min="0" max="0" step="0.1" value="0" disabled aria-label="播放進度">
+  <div class="time"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+
+  <button id="play" class="play" disabled>▶ 放</button>
+
+  <div class="speed">
+    <button id="slower" aria-label="減速 0.05">&lt;</button>
+    <button id="rate" title="點一下重設為 1.00">1.00x</button>
+    <button id="faster" aria-label="加速 0.05">&gt;</button>
+  </div>
+
+  <p class="hint">鍵盤：空白鍵 放/停　← → 倒退/前進 5 秒　[ ] 減/加速</p>
+</main>
+
+<audio id="audio" preload="metadata"></audio>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const audio = $('audio'), seek = $('seek'), playBtn = $('play');
+
+const KEY_PREFIX = 'pos:';
+const MAX_AGE = 7 * 24 * 60 * 60 * 1000;   // 進度記錄保留 7 天
+const MIN_RATE = 0.25, MAX_RATE = 3, STEP = 0.05;
+
+let key = null;        // 目前檔案的記錄鍵
+let objUrl = null;
+let dragging = false;
+
+// ---------- localStorage（私密模式等情況可能丟例外） ----------
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del(k) { try { localStorage.removeItem(k); } catch {} },
+};
+
+const isFresh = (rec) => rec && typeof rec.at === 'number' && Date.now() - rec.at <= MAX_AGE;
+
+function purgeOld() {
+  try {
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(KEY_PREFIX) && !isFresh(store.get(k))) localStorage.removeItem(k);
+    }
+  } catch {}
+}
+
+function savePos() {
+  if (!key || audio.readyState < 1 || audio.ended) return;
+  store.set(key, { t: audio.currentTime, rate: audio.playbackRate, at: Date.now() });
+}
+
+// ---------- 顯示 ----------
+function fmt(s) {
+  if (!isFinite(s) || s < 0) s = 0;
+  s = Math.floor(s);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = String(s % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+
+function updateTime() {
+  if (!dragging) seek.value = audio.currentTime;
+  $('cur').textContent = fmt(dragging ? +seek.value : audio.currentTime);
+}
+
+function updateDuration() {
+  const d = audio.duration;
+  seek.max = isFinite(d) ? d : 0;
+  $('dur').textContent = fmt(d);
+}
+
+function updatePlayBtn() {
+  playBtn.textContent = audio.paused ? '▶ 放' : '⏸ 停';
+  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+}
+
+function setRate(r) {
+  r = Math.min(MAX_RATE, Math.max(MIN_RATE, Math.round(r * 100) / 100));
+  audio.defaultPlaybackRate = r;
+  audio.playbackRate = r;
+  $('rate').textContent = r.toFixed(2) + 'x';
+  $('slower').disabled = r <= MIN_RATE;
+  $('faster').disabled = r >= MAX_RATE;
+}
+
+// ---------- 開檔 ----------
+$('file').addEventListener('change', (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';                 // 允許再次選同一個檔
+  if (!f) return;
+
+  if (key && !audio.paused) savePos(); // 切換前先存舊檔進度
+  if (objUrl) URL.revokeObjectURL(objUrl);
+
+  key = KEY_PREFIX + f.name + ':' + f.size;
+  objUrl = URL.createObjectURL(f);
+  $('name').textContent = f.name;
+  $('note').textContent = '';
+  playBtn.disabled = true;
+  seek.disabled = true;
+  audio.src = objUrl;
+});
+
+audio.addEventListener('loadedmetadata', () => {
+  updateDuration();
+  const rec = store.get(key);
+  if (isFresh(rec) && rec.t > 0 && (!isFinite(audio.duration) || rec.t < audio.duration - 1)) {
+    audio.currentTime = rec.t;
+    if (rec.rate) setRate(rec.rate);
+    $('note').textContent = `從 ${fmt(rec.t)} 繼續`;
+  } else {
+    if (rec) store.del(key);
+    setRate(audio.defaultPlaybackRate);
+  }
+  updateTime();
+  playBtn.disabled = false;
+  seek.disabled = false;
+  updatePlayBtn();
+  if ('mediaSession' in navigator && 'MediaMetadata' in window) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: $('name').textContent });
+  }
+});
+
+audio.addEventListener('error', () => {
+  if (!audio.getAttribute('src')) return;
+  $('note').textContent = '無法播放此檔案';
+  playBtn.disabled = true;
+});
+
+// ---------- 播放 / 停止 ----------
+playBtn.addEventListener('click', () => (audio.paused ? audio.play() : audio.pause()));
+audio.addEventListener('play', updatePlayBtn);
+audio.addEventListener('pause', () => { updatePlayBtn(); savePos(); });   // 按停 → 記錄進度
+audio.addEventListener('ended', () => {
+  updatePlayBtn();
+  store.del(key);                                // 播完 → 清除記錄，下次從頭
+  $('note').textContent = '已播放完畢';
+});
+audio.addEventListener('timeupdate', updateTime);
+audio.addEventListener('durationchange', updateDuration);
+
+// ---------- 進度條 ----------
+seek.addEventListener('input', () => { dragging = true; updateTime(); });
+seek.addEventListener('change', () => {
+  audio.currentTime = +seek.value;
+  dragging = false;
+  if (audio.paused) savePos();
+});
+
+// ---------- 速度 ----------
+$('slower').addEventListener('click', () => { setRate(audio.playbackRate - STEP); savePos(); });
+$('faster').addEventListener('click', () => { setRate(audio.playbackRate + STEP); savePos(); });
+$('rate').addEventListener('click', () => { setRate(1); savePos(); });
+
+// ---------- 鍵盤（電腦） ----------
+document.addEventListener('keydown', (e) => {
+  if (!key || e.ctrlKey || e.altKey || e.metaKey) return;
+  const skip = (d) => { audio.currentTime = Math.max(0, audio.currentTime + d); };
+  switch (e.key) {
+    case ' ': e.preventDefault(); if (!playBtn.disabled) playBtn.click(); break;
+    case 'ArrowLeft': if (e.target !== seek) skip(-5); break;
+    case 'ArrowRight': if (e.target !== seek) skip(5); break;
+    case '[': $('slower').click(); break;
+    case ']': $('faster').click(); break;
+  }
+});
+
+// ---------- 鎖屏 / 通知列控制（Android） ----------
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const set = (action, fn) => { try { ms.setActionHandler(action, fn); } catch {} };
+  set('play', () => audio.play());
+  set('pause', () => audio.pause());
+  set('seekbackward', (d) => { audio.currentTime = Math.max(0, audio.currentTime - (d.seekOffset || 10)); });
+  set('seekforward', (d) => { audio.currentTime = audio.currentTime + (d.seekOffset || 10); });
+}
+
+// ---------- 關閉 / 切到背景時也存一次 ----------
+window.addEventListener('pagehide', savePos);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') savePos(); });
+
+// ---------- 啟動 ----------
+purgeOld();
+setRate(1);
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+</script>
+</body>
+</html>
