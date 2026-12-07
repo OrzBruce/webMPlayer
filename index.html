@@ -52,6 +52,15 @@
   .speed { display: grid; grid-template-columns: 72px 1fr 72px; gap: 10px; }
   .speed button { padding: 14px 0; font-size: 1.3rem; font-weight: 700; }
   #rate { font-variant-numeric: tabular-nums; }
+  .jump { display: flex; align-items: center; gap: 6px; margin: 0; }
+  .jump input {
+    font: inherit; color: var(--fg); background: var(--bg); text-align: center;
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 4px;
+    width: 0; flex: 1 1 0; min-width: 0; font-variant-numeric: tabular-nums;
+  }
+  .jump #jh { flex-grow: 1.4; }
+  .jump span { color: var(--muted); font-weight: 700; }
+  .jump button { padding: 10px 14px; font-weight: 600; flex: none; }
   .hint { color: var(--muted); font-size: .8rem; text-align: center; margin: 0; }
   @media (hover: none) { .hint { display: none; } }
 </style>
@@ -69,6 +78,15 @@
 
   <input id="seek" type="range" min="0" max="0" step="0.1" value="0" disabled aria-label="播放進度">
   <div class="time"><span id="cur">0:00</span><span id="dur">0:00</span></div>
+
+  <form id="jump" class="jump" autocomplete="off">
+    <input id="jh" type="text" inputmode="numeric" placeholder="時" aria-label="時" disabled>
+    <span>:</span>
+    <input id="jm" type="text" inputmode="numeric" placeholder="分" maxlength="2" aria-label="分" disabled>
+    <span>:</span>
+    <input id="js" type="text" inputmode="numeric" placeholder="秒" maxlength="2" aria-label="秒" disabled>
+    <button id="jumpBtn" type="submit" disabled>跳轉</button>
+  </form>
 
   <button id="play" class="play" disabled>▶ 放</button>
 
@@ -166,6 +184,7 @@ $('file').addEventListener('change', (e) => {
   $('note').textContent = '';
   playBtn.disabled = true;
   seek.disabled = true;
+  setJumpEnabled(false);
   audio.src = objUrl;
 });
 
@@ -183,6 +202,7 @@ audio.addEventListener('loadedmetadata', () => {
   updateTime();
   playBtn.disabled = false;
   seek.disabled = false;
+  setJumpEnabled(true);
   updatePlayBtn();
   if ('mediaSession' in navigator && 'MediaMetadata' in window) {
     navigator.mediaSession.metadata = new MediaMetadata({ title: $('name').textContent });
@@ -215,6 +235,32 @@ seek.addEventListener('change', () => {
   if (audio.paused) savePos();
 });
 
+// ---------- 跳到指定時間（時數不設上限） ----------
+const jumpFields = [$('jh'), $('jm'), $('js')];
+function setJumpEnabled(on) {
+  for (const el of [...jumpFields, $('jumpBtn')]) el.disabled = !on;
+}
+for (const el of jumpFields) {
+  el.addEventListener('input', () => { el.value = el.value.replace(/\D/g, ''); });
+  el.addEventListener('focus', () => el.select());
+}
+$('jump').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!key || playBtn.disabled) return;
+  const [h, m, s] = jumpFields.map((el) => parseInt(el.value || '0', 10));
+  if (m > 59 || s > 59) { $('note').textContent = '分、秒請輸入 0–59'; return; }
+  const t = h * 3600 + m * 60 + s;
+  if (isFinite(audio.duration) && t >= audio.duration) {
+    $('note').textContent = `超出長度（總長 ${fmt(audio.duration)}）`;
+    return;
+  }
+  audio.currentTime = t;
+  updateTime();
+  $('note').textContent = `跳到 ${fmt(t)}`;
+  document.activeElement.blur();
+  audio.play();
+});
+
 // ---------- 速度 ----------
 $('slower').addEventListener('click', () => { setRate(audio.playbackRate - STEP); savePos(); });
 $('faster').addEventListener('click', () => { setRate(audio.playbackRate + STEP); savePos(); });
@@ -223,6 +269,8 @@ $('rate').addEventListener('click', () => { setRate(1); savePos(); });
 // ---------- 鍵盤（電腦） ----------
 document.addEventListener('keydown', (e) => {
   if (!key || e.ctrlKey || e.altKey || e.metaKey) return;
+  if (e.target.type === 'text') return;          // 正在輸入跳轉時間
+
   const skip = (d) => { audio.currentTime = Math.max(0, audio.currentTime + d); };
   switch (e.key) {
     case ' ': e.preventDefault(); if (!playBtn.disabled) playBtn.click(); break;
