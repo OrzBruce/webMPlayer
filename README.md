@@ -10,6 +10,20 @@
 - 音檔只在本機讀取，不會上傳
 - 電腦鍵盤：空白鍵 放/停、← → 倒退/前進 5 秒、`[` `]` 減/加速
 
+## 附近傳檔（類似 LocalSend）
+
+1. 兩台裝置連同一個 Wi‑Fi，都按右上角的 📡 圖示啟用 → 各自得到代碼（手機 `m123`、電腦 `c456`）
+2. 幾秒後會出現對方的代碼按鈕 → 點下去 → 選檔案（可多選）→「傳送」
+3. 接收端跳出確認 →「接受」→ 收完自動存到預設的下載資料夾
+
+說明與限制：
+
+- 瀏覽器無法發 UDP 廣播，也無法和真正的 LocalSend App 互通。找裝置時透過 PeerJS 公共伺服器（`0.peerjs.com`）交換代碼和連線資訊，因此**啟用時需要網路**；公網 IP 相同的裝置會互相看到。
+- 檔案用 WebRTC 點對點直接傳（加密），不經過伺服器，也不使用 TURN 中繼。所以 Wi‑Fi 若開了「AP 隔離」（常見於訪客網路、部分公司網路），會找得到對方但傳不過去。
+- 接收端會把檔案先放在記憶體再存檔，非常大的檔案（例如 1 GB）在手機上可能不夠記憶體。
+- 一次收多個檔案時，Chrome 第一次會詢問「允許下載多個檔案」，請選允許。
+- PeerJS 函式庫在 `peerjs.min.js`（v1.5.5），已加入離線快取。
+
 ## 本機測試
 
 在 `player` 資料夾裡執行：
@@ -26,7 +40,7 @@ uv run python -m http.server 8000
 
 1. 在 GitHub 建立新的 **public** repo，例如 `webm-player`
 2. 進 repo →「Add file → Upload files」，把本資料夾裡除了 README 以外的檔案全部拖上去：
-   `index.html`、`sw.js`、`manifest.webmanifest`、`icon.svg`、`icon-192.png`、`icon-512.png`、`icon-maskable.png`
+   `index.html`、`sw.js`、`peerjs.min.js`、`manifest.webmanifest`、`icon.svg`、`icon-192.png`、`icon-512.png`、`icon-maskable.png`
 3. Settings → Pages → Build and deployment → Source 選「Deploy from a branch」，Branch 選 `main`、`/ (root)` → Save
 4. 等一兩分鐘，網址會是 `https://<你的帳號>.github.io/webm-player/`
 

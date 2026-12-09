@@ -63,11 +63,55 @@
   .jump button { padding: 10px 14px; font-weight: 600; flex: none; }
   .hint { color: var(--muted); font-size: .8rem; text-align: center; margin: 0; }
   @media (hover: none) { .hint { display: none; } }
+  [hidden] { display: none !important; }
+
+  /* ---------- 附近傳檔 ---------- */
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .icon { width: 44px; height: 44px; padding: 0; display: grid; place-items: center; flex: none; }
+  .icon svg { width: 24px; height: 24px; }
+  .icon[aria-pressed="true"] { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
+  .ls { border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+        display: flex; flex-direction: column; gap: 10px; background: var(--bg); }
+  .ls-head { display: flex; align-items: baseline; gap: 8px; color: var(--muted); }
+  .ls-head b { color: var(--fg); font-size: 1.4rem; letter-spacing: .05em; font-variant-numeric: tabular-nums; }
+  .ls-status { color: var(--muted); font-size: .9rem; }
+  .ls-peers { display: flex; flex-wrap: wrap; gap: 8px; }
+  .ls-peers:empty { display: none; }
+  .ls-peers button { padding: 10px 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .ls-xfer { font-size: .9rem; display: flex; flex-direction: column; gap: 6px; word-break: break-all; }
+  .ls-xfer progress { width: 100%; accent-color: var(--accent); }
+  dialog { background: var(--card); color: var(--fg); border: 1px solid var(--border);
+           border-radius: 16px; padding: 20px; width: min(420px, calc(100vw - 32px)); }
+  dialog::backdrop { background: rgba(0, 0, 0, .45); }
+  dialog h2 { margin: 0 0 10px; font-size: 1.1rem; }
+  dialog ul { margin: 0; padding-left: 1.2em; max-height: 40vh; overflow: auto; word-break: break-all; }
+  dialog p { color: var(--muted); margin: 10px 0 0; font-size: .9rem; }
+  .dlg-btns { display: flex; justify-content: flex-end; gap: 10px; margin-top: 16px; }
+  .dlg-btns button { padding: 10px 18px; font-weight: 600; }
+  .dlg-btns .primary { background: var(--accent); color: var(--accent-fg); border-color: transparent; }
 </style>
 </head>
 <body>
 <main>
-  <h1>WebM 播放器</h1>
+  <div class="top">
+    <h1>WebM 播放器</h1>
+    <button id="lsBtn" class="icon" aria-pressed="false" title="附近傳檔" aria-label="附近傳檔">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49M7.76 16.24a6 6 0 0 1 0-8.49M19.07 4.93a10 10 0 0 1 0 14.14M4.93 19.07a10 10 0 0 1 0-14.14"/>
+      </svg>
+    </button>
+  </div>
+
+  <section id="ls" class="ls" hidden>
+    <div class="ls-head"><span>我的代碼</span><b id="lsCode">····</b></div>
+    <div id="lsStatus" class="ls-status"></div>
+    <div id="lsPeers" class="ls-peers"></div>
+    <div id="lsXfer" class="ls-xfer" hidden>
+      <div id="lsXferText"></div>
+      <progress id="lsProg" max="1" value="0"></progress>
+    </div>
+    <input id="lsFile" type="file" multiple hidden>
+  </section>
 
   <label class="pick">選擇檔案
     <input id="file" type="file" accept="audio/*,video/webm,.webm" hidden>
@@ -100,6 +144,20 @@
 </main>
 
 <audio id="audio" preload="metadata"></audio>
+
+<dialog id="dlg">
+  <form method="dialog">
+    <h2 id="dlgTitle"></h2>
+    <ul id="dlgList"></ul>
+    <p id="dlgSum"></p>
+    <div class="dlg-btns">
+      <button id="dlgNo" value="no"></button>
+      <button id="dlgOk" value="ok" class="primary"></button>
+    </div>
+  </form>
+</dialog>
+
+<script src="peerjs.min.js"></script>
 
 <script>
 const $ = (id) => document.getElementById(id);
@@ -270,6 +328,7 @@ $('rate').addEventListener('click', () => { setRate(1); savePos(); });
 document.addEventListener('keydown', (e) => {
   if (!key || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.target.type === 'text') return;          // 正在輸入跳轉時間
+  if ($('dlg').open) return;                     // 傳檔對話框開著
 
   const skip = (d) => { audio.currentTime = Math.max(0, audio.currentTime + d); };
   switch (e.key) {
@@ -294,6 +353,465 @@ if ('mediaSession' in navigator) {
 // ---------- 關閉 / 切到背景時也存一次 ----------
 window.addEventListener('pagehide', savePos);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') savePos(); });
+
+// =====================================================================
+// 附近傳檔（LocalSend 風格）
+//   瀏覽器不能發 UDP 廣播，所以改用 PeerJS 公共伺服器做「信令」：
+//   - 用 STUN 取得公網 IP → 雜湊成房間號（同一個 Wi-Fi ＝ 同一間）
+//   - 房間裡第一台啟用的裝置搶到 lobby ID，負責整理名單、轉發給大家
+//   - 檔案以 WebRTC DataChannel 點對點直傳（不經過伺服器、不使用 TURN 中繼）
+// =====================================================================
+const LS = (() => {
+  const NS = 'y2m-webm-';
+  const CHUNK = 64 * 1024;                 // 每塊 64 KB
+  const HIGH = 4 * 1024 * 1024;            // 傳送緩衝上限，超過就等
+  const PING = 4000, STALE = 13000;        // 名單心跳 / 逾時
+  const PEER_OPTS = { debug: 0, config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] } };
+  const isMobile = navigator.userAgentData
+    ? navigator.userAgentData.mobile
+    : /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+  let on = false, gen = 0;                 // gen：每次啟用/停用遞增，讓舊的非同步流程自行放棄
+  let room = null, code = null;
+  let me = null;                           // 本機 Peer（接收傳檔連線）
+  let hub = null;                          // 若本機擔任名單整理者：lobby Peer
+  let lobby = null;                        // 本機 → lobby 的連線
+  let members = new Map();                 // hub 用：peerId → { conn, code, seen }
+  let peers = [];                          // 目前看到的其他裝置代碼
+  let lastList = 0, joining = false, timer = null, rejoinTimer = null;
+  let busy = false;                        // 正在傳送或接收
+  const pending = new Set();               // 連線中的 connectTo
+
+  const lobbyId = () => NS + 'lobby-' + room;
+  const peerId = (c) => NS + room + '-' + c;
+
+  // ---------- 小工具 ----------
+  function fmtSize(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1024 ** 2) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 ** 3) return (n / 1024 ** 2).toFixed(1) + ' MB';
+    return (n / 1024 ** 3).toFixed(2) + ' GB';
+  }
+  const status = (t) => { $('lsStatus').textContent = t; };
+  function xfer(text, frac) {
+    $('lsXfer').hidden = false;
+    $('lsXferText').textContent = text;
+    if (frac == null) $('lsProg').removeAttribute('value'); else $('lsProg').value = frac;
+  }
+  const safeName = (s) => String(s || 'file').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').slice(0, 200) || 'file';
+
+  // ---------- 房間號：公網 IP 的雜湊 ----------
+  function publicIp() {
+    return new Promise((resolve) => {
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }] });
+      const ips = [];
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true; clearTimeout(t); pc.close();
+        const v4 = ips.find((ip) => ip.includes('.'));
+        resolve(v4 || (ips[0] ? ips[0].split(':').slice(0, 4).join(':') : null));  // IPv6 取 /64
+      };
+      const t = setTimeout(done, 5000);
+      pc.onicecandidate = (e) => {
+        if (!e.candidate) return done();
+        const parts = e.candidate.candidate.split(' ');
+        if (parts[7] === 'srflx') { ips.push(parts[4]); if (parts[4].includes('.')) done(); }
+      };
+      pc.createDataChannel('x');
+      pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(done);
+    });
+  }
+
+  async function roomKey() {
+    const ip = await publicIp();
+    if (!ip) throw new Error('無法取得網路資訊（STUN 被擋？）');
+    const data = new TextEncoder().encode('y2m:' + ip);
+    if (crypto.subtle) {
+      const h = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+      return [...h.slice(0, 8)].map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+    let h = 0x811c9dc5;                                    // 非安全環境的退路：FNV-1a
+    for (const b of data) h = Math.imul(h ^ b, 0x01000193) >>> 0;
+    return h.toString(16);
+  }
+
+  // ---------- PeerJS 包裝 ----------
+  function openPeer(id) {
+    return new Promise((resolve, reject) => {
+      const p = new Peer(id, PEER_OPTS);
+      const onErr = (err) => { p.destroy(); reject(err); };
+      p.once('error', onErr);
+      p.once('open', () => { p.off('error', onErr); resolve(p); });
+    });
+  }
+
+  function connectTo(id, opts) {
+    return new Promise((resolve, reject) => {
+      if (!me || me.destroyed) return reject(new Error('尚未連線'));
+      const conn = me.connect(id, opts);
+      const entry = { id, fail: (msg) => { cleanup(); conn.close(); reject(new Error(msg)); } };
+      const t = setTimeout(() => entry.fail('對方沒有回應'), 10000);
+      const cleanup = () => { clearTimeout(t); pending.delete(entry); };
+      pending.add(entry);
+      conn.once('open', () => { cleanup(); resolve(conn); });
+      conn.once('error', () => entry.fail('連線失敗'));
+    });
+  }
+
+  // ---------- 啟用 / 停用 ----------
+  async function start() {
+    if (typeof Peer === 'undefined') { alert('附近傳檔需要網路（無法載入 PeerJS）'); return; }
+    const g = ++gen;
+    on = true;
+    $('lsBtn').setAttribute('aria-pressed', 'true');
+    $('ls').hidden = false;
+    $('lsCode').textContent = '····';
+    $('lsXfer').hidden = true;
+    renderPeers([]);
+    status('取得網路資訊…');
+    try {
+      room = await roomKey();
+      if (g !== gen) return;
+      status('連線到伺服器…');
+      let p;
+      for (let i = 0; ; i++) {
+        const c = (isMobile ? 'm' : 'c') + String(Math.floor(Math.random() * 1000)).padStart(3, '0');
+        try { p = await openPeer(peerId(c)); code = c; break; }
+        catch (err) { if (err.type !== 'unavailable-id' || i >= 8) throw err; }   // 代碼撞號 → 換一個
+      }
+      if (g !== gen) { p.destroy(); return; }
+      me = p;
+      $('lsCode').textContent = code;
+      me.on('connection', onIncoming);
+      me.on('error', (err) => {
+        if (err.type === 'peer-unavailable') {
+          for (const e of [...pending]) if (String(err.message).includes(e.id)) e.fail('對方已離線');
+        } else if (['network', 'server-error', 'socket-error', 'socket-closed', 'disconnected'].includes(err.type)) {
+          status('與伺服器連線中斷，重試中…');
+        }
+      });
+      status('搜尋附近裝置…');
+      timer = setInterval(tick, PING);
+      joinLobby();
+    } catch (err) {
+      if (g !== gen) return;
+      stop();
+      alert('附近傳檔啟用失敗：' + (err.message || err.type || err));
+    }
+  }
+
+  function stop() {
+    gen++;
+    on = false;
+    clearInterval(timer); clearTimeout(rejoinTimer);
+    for (const e of [...pending]) e.fail('已停用');
+    if (lobby) lobby.close();
+    if (hub) hub.destroy();
+    if (me) me.destroy();
+    lobby = hub = me = null;
+    members = new Map(); code = null; joining = false; busy = false;
+    if ($('dlg').open) $('dlg').close();
+    $('lsBtn').setAttribute('aria-pressed', 'false');
+    $('ls').hidden = true;
+    renderPeers([]);
+  }
+
+  // ---------- 名單（lobby） ----------
+  async function joinLobby() {
+    if (!on || joining) return;
+    joining = true;
+    const g = gen;
+    clearTimeout(rejoinTimer);
+    if (lobby) { const c = lobby; lobby = null; c.close(); }
+    try {
+      if (!hub) {                                          // 先試著自己當名單整理者
+        try { hub = await openPeer(lobbyId()); if (g !== gen) { hub.destroy(); hub = null; return; } setupHub(hub); }
+        catch (err) { if (err.type !== 'unavailable-id') throw err; }   // 已經有人當了
+      }
+      if (g !== gen) return;
+      const c = await connectTo(lobbyId(), { serialization: 'json', metadata: { kind: 'lobby' } });
+      if (g !== gen) { c.close(); return; }
+      lobby = c;
+      lastList = Date.now();
+      c.on('data', (d) => {
+        if (d && d.t === 'peers' && Array.isArray(d.list)) {
+          lastList = Date.now();
+          renderPeers(d.list.filter((x) => typeof x === 'string' && /^[mc]\d{3}$/.test(x) && x !== code));
+        }
+      });
+      c.on('close', () => { if (lobby === c) { lobby = null; scheduleRejoin(); } });
+      c.send({ t: 'hello', code });
+    } catch {
+      if (g === gen) { joining = false; scheduleRejoin(); }
+    } finally {
+      if (g === gen) joining = false;
+    }
+  }
+
+  function scheduleRejoin() {
+    if (!on || joining) return;
+    clearTimeout(rejoinTimer);
+    rejoinTimer = setTimeout(joinLobby, 500 + Math.random() * 1500);   // 隨機延遲，避免大家同時搶
+  }
+
+  function setupHub(p) {
+    members = new Map();
+    p.on('connection', (c) => {
+      c.on('data', (d) => {
+        if (!d || typeof d.code !== 'string') return;
+        const isNew = !members.has(c.peer);
+        members.set(c.peer, { conn: c, code: d.code, seen: Date.now() });
+        if (isNew || d.t === 'hello') broadcast();
+      });
+      c.on('close', () => {
+        const m = members.get(c.peer);
+        if (m && m.conn === c) { members.delete(c.peer); broadcast(); }
+      });
+    });
+    p.on('error', (err) => {
+      if (err.type === 'unavailable-id' && hub === p) { p.destroy(); hub = null; }   // 重連時 ID 被別人拿走
+    });
+  }
+
+  function broadcast() {
+    const list = [...members.values()].map((m) => m.code);
+    for (const m of members.values()) if (m.conn.open) m.conn.send({ t: 'peers', list });
+  }
+
+  function tick() {
+    if (!on) return;
+    if (me && me.disconnected && !me.destroyed) me.reconnect();
+    if (hub && hub.disconnected && !hub.destroyed) hub.reconnect();
+    if (hub) {
+      const now = Date.now();
+      for (const [id, m] of members) if (now - m.seen > STALE) { members.delete(id); m.conn.close(); }
+      broadcast();
+    }
+    if (lobby && lobby.open) lobby.send({ t: 'ping', code });
+    if (!joining && Date.now() - lastList > STALE) {      // 名單整理者不見了 → 重新加入（可能由自己接手）
+      renderPeers([]);
+      if (lobby) { const c = lobby; lobby = null; c.close(); }
+      scheduleRejoin();
+    }
+  }
+
+  function renderPeers(list) {
+    peers = list;
+    const box = $('lsPeers');
+    box.textContent = '';
+    for (const c of [...list].sort()) {
+      const b = document.createElement('button');
+      b.textContent = (c[0] === 'm' ? '📱 ' : '💻 ') + c;
+      b.disabled = busy;
+      b.addEventListener('click', () => sendTo(c));
+      box.appendChild(b);
+    }
+    if (on && me) status(list.length ? '點對方的代碼傳送檔案' : '搜尋附近裝置…（請在另一台裝置也開啟附近傳檔）');
+  }
+  const setBusy = (v) => { busy = v; renderPeers(peers); };
+
+  // ---------- 對話框 ----------
+  function ask(title, files, okText, noText) {
+    const dlg = $('dlg');
+    $('dlgTitle').textContent = title;
+    const ul = $('dlgList');
+    ul.textContent = '';
+    for (const f of files) {
+      const li = document.createElement('li');
+      li.textContent = `${f.name}（${fmtSize(f.size)}）`;
+      ul.appendChild(li);
+    }
+    $('dlgSum').textContent = `共 ${files.length} 個檔案，${fmtSize(files.reduce((s, f) => s + f.size, 0))}`;
+    $('dlgOk').textContent = okText;
+    $('dlgNo').textContent = noText;
+    dlg.returnValue = '';
+    dlg.showModal();
+    return new Promise((res) => dlg.addEventListener('close', () => res(dlg.returnValue === 'ok'), { once: true }));
+  }
+
+  function pickFiles() {
+    return new Promise((res) => {
+      const inp = $('lsFile');
+      inp.value = '';
+      const done = () => { inp.onchange = inp.oncancel = null; res([...inp.files]); };
+      inp.onchange = done;
+      inp.oncancel = done;
+      inp.click();
+    });
+  }
+
+  // ---------- 傳送 ----------
+  const sendJson = (conn, obj) => conn.dataChannel.send(JSON.stringify(obj));
+
+  async function drain(dc) {                               // 緩衝太滿就等它消化
+    if (dc.readyState !== 'open') throw new Error('連線中斷');
+    if (dc.bufferedAmount < HIGH) return;
+    dc.bufferedAmountLowThreshold = HIGH / 4;
+    await new Promise((res, rej) => {
+      const off = () => { dc.removeEventListener('bufferedamountlow', ok); dc.removeEventListener('close', bad); };
+      const ok = () => { off(); res(); };
+      const bad = () => { off(); rej(new Error('連線中斷')); };
+      dc.addEventListener('bufferedamountlow', ok);
+      dc.addEventListener('close', bad);
+    });
+  }
+
+  function inbox(conn) {                                   // 依序讀取對方的 JSON 訊息
+    const q = [], waiters = [];
+    let closed = false;
+    conn.on('data', (d) => {
+      if (typeof d !== 'string') return;
+      let m; try { m = JSON.parse(d); } catch { return; }
+      const w = waiters.shift();
+      if (w) w.res(m); else q.push(m);
+    });
+    conn.on('close', () => { closed = true; for (const w of waiters.splice(0)) w.rej(new Error('連線中斷')); });
+    return {
+      next(ms) {
+        if (q.length) return Promise.resolve(q.shift());
+        if (closed) return Promise.reject(new Error('連線中斷'));
+        return new Promise((res, rej) => {
+          const w = {
+            res: (v) => { clearTimeout(t); res(v); },
+            rej: (e) => { clearTimeout(t); rej(e); },
+          };
+          const t = setTimeout(() => { waiters.splice(waiters.indexOf(w), 1); rej(new Error('對方沒有回應')); }, ms);
+          waiters.push(w);
+        });
+      },
+    };
+  }
+
+  async function sendTo(target) {
+    if (busy || !on) return;
+    const files = await pickFiles();
+    if (!files.length || busy || !on) return;
+    if (!(await ask(`傳送給 ${target}？`, files, '傳送', '取消')) || busy || !on) return;
+
+    const g = gen;
+    setBusy(true);
+    let conn = null;
+    try {
+      xfer(`連線到 ${target}…`);
+      conn = await connectTo(peerId(target), { serialization: 'raw', reliable: true, metadata: { kind: 'xfer' } });
+      const msgs = inbox(conn);
+      sendJson(conn, { t: 'offer', from: code, files: files.map((f) => ({ name: f.name, size: f.size, type: f.type })) });
+      xfer(`等待 ${target} 接受…`);
+      const r = await msgs.next(120000);
+      if (r.t === 'busy') throw new Error(`${target} 正在忙`);
+      if (r.t !== 'accept') throw new Error(`${target} 拒絕了`);
+
+      const total = files.reduce((s, f) => s + f.size, 0);
+      let sent = 0, shown = 0;
+      for (const [i, f] of files.entries()) {
+        sendJson(conn, { t: 'file', i });
+        for (let o = 0; o < f.size; o += CHUNK) {
+          const buf = await f.slice(o, o + CHUNK).arrayBuffer();
+          await drain(conn.dataChannel);
+          conn.dataChannel.send(buf);
+          sent += buf.byteLength;
+          if (Date.now() - shown > 150) {
+            shown = Date.now();
+            xfer(`傳送中（${i + 1}/${files.length}）${f.name}　${fmtSize(sent)} / ${fmtSize(total)}`, total ? sent / total : 1);
+          }
+        }
+        sendJson(conn, { t: 'end', i });
+      }
+      xfer(`等待 ${target} 完成接收…`, 1);
+      const d = await msgs.next(120000);
+      if (d.t !== 'done') throw new Error('對方未完成接收');
+      if (g === gen) xfer(`已傳送 ${files.length} 個檔案給 ${target}（${fmtSize(total)}）✓`, 1);
+    } catch (err) {
+      if (g === gen) xfer('傳送失敗：' + err.message, 0);
+    } finally {
+      if (conn) setTimeout(() => conn.close(), 1000);
+      if (g === gen) setBusy(false);
+    }
+  }
+
+  // ---------- 接收 ----------
+  function onIncoming(conn) {
+    if (!conn.metadata || conn.metadata.kind !== 'xfer') { conn.close(); return; }
+    const g = gen;
+    let offer = null, mine = false, accepted = false, finished = false;
+    let cur = null, parts = [], got = 0, total = 0, shown = 0;
+
+    const release = () => { if (mine && g === gen) { mine = false; setBusy(false); } };
+    const reply = (obj) => { try { conn.dataChannel.send(JSON.stringify(obj)); } catch {} };
+
+    conn.on('data', async (d) => {
+      if (typeof d !== 'string') {                         // 檔案內容
+        if (!accepted || !cur) return;
+        parts.push(d);
+        got += d.byteLength;
+        if (Date.now() - shown > 150) {
+          shown = Date.now();
+          xfer(`接收中（${offer.from}）${cur.name}　${fmtSize(got)} / ${fmtSize(total)}`, total ? got / total : 1);
+        }
+        return;
+      }
+      let m; try { m = JSON.parse(d); } catch { return; }
+
+      if (m.t === 'offer' && !offer) {
+        const ok = Array.isArray(m.files) && m.files.length > 0 && m.files.length <= 500 &&
+          m.files.every((f) => f && typeof f.size === 'number' && f.size >= 0);
+        if (!ok) { conn.close(); return; }
+        offer = {
+          from: /^[mc]\d{3}$/.test(m.from) ? m.from : '對方',
+          files: m.files.map((f) => ({ name: safeName(f.name), size: f.size, type: typeof f.type === 'string' ? f.type : '' })),
+        };
+        if (busy || $('dlg').open) { reply({ t: 'busy' }); setTimeout(() => conn.close(), 1000); return; }
+        mine = true;
+        setBusy(true);
+        total = offer.files.reduce((s, f) => s + f.size, 0);
+        const yes = await ask(`${offer.from} 想傳送檔案給你`, offer.files, '接受', '拒絕');
+        if (!conn.open || g !== gen) { release(); return; }
+        if (!yes) { reply({ t: 'reject' }); release(); setTimeout(() => conn.close(), 1000); return; }
+        accepted = true;
+        reply({ t: 'accept' });
+        xfer(`接收中（${offer.from}）…`, 0);
+      } else if (m.t === 'file' && accepted && offer.files[m.i]) {
+        cur = offer.files[m.i];
+        parts = [];
+      } else if (m.t === 'end' && accepted && cur) {
+        saveBlob(new Blob(parts, { type: cur.type || 'application/octet-stream' }), cur.name);
+        parts = [];
+        cur = null;
+        if (m.i === offer.files.length - 1) {
+          finished = true;
+          reply({ t: 'done' });
+          xfer(`已收到 ${offer.files.length} 個檔案（${fmtSize(total)}），存到下載資料夾 ✓`, 1);
+          release();
+        }
+      }
+    });
+
+    conn.on('close', () => {
+      if (!finished && mine && g === gen) {
+        if ($('dlg').open && !accepted) $('dlg').close();   // 對方取消了
+        if (accepted) xfer('接收中斷：連線已斷開', 0);
+      }
+      parts = [];
+      release();
+    });
+  }
+
+  function saveBlob(blob, name) {                          // 交給瀏覽器下載 → 預設下載資料夾
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  $('lsBtn').addEventListener('click', () => (on ? stop() : start()));
+  window.addEventListener('pagehide', () => { if (on) stop(); });   // 盡快釋放代碼
+  return { start, stop };
+})();
 
 // ---------- 啟動 ----------
 purgeOld();

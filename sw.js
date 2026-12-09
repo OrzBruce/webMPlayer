@@ -1,8 +1,9 @@
 // 改版時把版本號 +1，使用者下次連網開啟就會更新
-const CACHE = 'webm-player-v2';
+const CACHE = 'webm-player-v3';
 const FILES = [
   './',
   './index.html',
+  './peerjs.min.js',
   './manifest.webmanifest',
   './icon.svg',
   './icon-192.png',
